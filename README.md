@@ -75,7 +75,7 @@ Force one or the other with `services.backup-home.useSysteml = true | false`.
 
 ## What a run does
 
-1. Preflight: resolve the password, bail if the repo is locked, auto-`init` on first run.
+1. Preflight: resolve the password, wait about 10 minutes at most for an unreachable repo (no DNS yet after boot), bail if it is locked, auto-`init` on first run. `init` runs only when restic reports that the repo does not exist (exit code 10, restic 0.17 or later).
 2. Pre-backup retrieval test: sample from the latest snapshot, `restic restore --verify` into a temp dir, record a SHA-256/size manifest (written next to the log).
 3. `restic backup $HOME/ --exclude-file <generated> --verbose=2`, then `restic forget --keep-daily/weekly/monthly/yearly --prune`.
 4. `restic copy` the new snapshot to every replica; apply the same retention there. (Copied snapshots get new IDs — the program resolves them via the `original` field.)

@@ -367,6 +367,80 @@ fn check_password(cfg: &Config) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Snapshot listing and selection
 
+/// What restic's exit status says about a repository. Only `Missing` permits
+/// `init`: a repository we merely failed to reach must never be initialized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RepoProbe {
+    Exists,
+    Missing,
+    WrongPassword(String),
+    Unreachable(String),
+}
+
+/// Exit codes documented by restic since 0.17: 10 = repository does not
+/// exist, 12 = wrong password. Everything else (rclone without DNS, a dead
+/// ssh connection) is exit 1 and says nothing about existence.
+fn classify_probe(exit_code: Option<i32>, detail: String) -> RepoProbe {
+    match exit_code {
+        Some(0) => RepoProbe::Exists,
+        Some(10) => RepoProbe::Missing,
+        Some(12) => RepoProbe::WrongPassword(detail),
+        _ => RepoProbe::Unreachable(detail),
+    }
+}
+
+fn probe_repo(cfg: &Config, log: &Logger, repo: &str) -> Result<RepoProbe> {
+    let out = restic_cmd(cfg, repo, &strs(&["cat", "config", "--no-lock"]))
+        .output()
+        .with_context(|| format!("cannot spawn {}", cfg.restic_bin))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for l in stderr.lines() {
+        log.line(&format!("  [restic!] {l}"));
+    }
+    let tail: Vec<&str> = stderr.lines().rev().take(5).collect();
+    let tail = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+    Ok(classify_probe(out.status.code(), format!("{}: {tail}", out.status)))
+}
+
+/// How long to wait for a repository to become reachable. A run missed while
+/// the machine was off starts seconds after boot, before DNS is up.
+#[derive(Debug, Clone, Copy)]
+struct ConnectPolicy {
+    attempts: u32,
+    delay: Duration,
+}
+
+const CONNECT_POLICY: ConnectPolicy =
+    ConnectPolicy { attempts: 20, delay: Duration::from_secs(30) };
+
+/// Returns whether the repository exists, waiting out transport failures
+/// within `policy`. Errors mean its existence could not be established.
+fn repo_exists(cfg: &Config, log: &Logger, repo: &str, policy: ConnectPolicy) -> Result<bool> {
+    let mut attempt = 1;
+    loop {
+        match probe_repo(cfg, log, repo)? {
+            RepoProbe::Exists => return Ok(true),
+            RepoProbe::Missing => return Ok(false),
+            RepoProbe::WrongPassword(detail) => {
+                bail!("repository {repo} rejected the configured password: {detail}")
+            }
+            RepoProbe::Unreachable(detail) if attempt >= policy.attempts => bail!(
+                "repository {repo} is unreachable after {attempt} attempt(s); \
+                 not initializing it, because it may well exist: {detail}"
+            ),
+            RepoProbe::Unreachable(_) => {
+                log.line(&format!(
+                    "repository {repo} unreachable (attempt {attempt}/{}); retrying in {}s",
+                    policy.attempts,
+                    policy.delay.as_secs()
+                ));
+                std::thread::sleep(policy.delay);
+                attempt += 1;
+            }
+        }
+    }
+}
+
 fn snapshots(cfg: &Config, log: &Logger, repo: &str) -> Result<Vec<Snapshot>> {
     let out = run_restic_capture(cfg, log, repo, &strs(&["snapshots", "--json"]))?;
     let parsed: Option<Vec<Snapshot>> =
@@ -669,30 +743,32 @@ fn sync_replica(
 ) -> Result<()> {
     let home = cfg.home.trim_end_matches('/');
 
-    // The same stale-lock hygiene the primary gets in preflight. A run
-    // interrupted mid-prune leaves a dead lock here, and every later
-    // `forget --prune` on this replica fails until someone unlocks by hand
-    // (observed 2026-08-01..02 on rsync.net, three stale locks deep).
-    // `restic unlock` never touches locks held by live processes. Errors
-    // ignored — the repo may not exist yet.
-    let _ = run_restic_capture(cfg, log, replica, &strs(&["unlock"]));
-
-    let existing = match snapshots(cfg, log, replica) {
-        Ok(list) => Some(list),
-        Err(_) => {
-            log.line(&format!("initializing replica repository {replica} (chunker params copied from primary)"));
-            let args = vec![
-                "init".to_string(),
-                "--copy-chunker-params".to_string(),
-                "--from-repo".to_string(),
-                cfg.repo.clone(),
-                "--from-password-command".to_string(),
-                cfg.password_command.clone(),
-            ];
-            run_restic_logged(cfg, log, replica, &args)
-                .with_context(|| format!("cannot reach or initialize replica {replica}"))?;
-            None
-        }
+    let existing = if repo_exists(cfg, log, replica, CONNECT_POLICY)
+        .with_context(|| format!("cannot reach replica {replica}"))?
+    {
+        // The same stale-lock hygiene the primary gets in preflight. A run
+        // interrupted mid-prune leaves a dead lock here, and every later
+        // `forget --prune` on this replica fails until someone unlocks by
+        // hand (observed 2026-08-01..02 on rsync.net, three stale locks
+        // deep). `restic unlock` never touches locks held by live processes.
+        let _ = run_restic_capture(cfg, log, replica, &strs(&["unlock"]));
+        Some(
+            snapshots(cfg, log, replica)
+                .with_context(|| format!("cannot list snapshots in replica {replica}"))?,
+        )
+    } else {
+        log.line(&format!("initializing replica repository {replica} (chunker params copied from primary)"));
+        let args = vec![
+            "init".to_string(),
+            "--copy-chunker-params".to_string(),
+            "--from-repo".to_string(),
+            cfg.repo.clone(),
+            "--from-password-command".to_string(),
+            cfg.password_command.clone(),
+        ];
+        run_restic_logged(cfg, log, replica, &args)
+            .with_context(|| format!("cannot initialize replica {replica}"))?;
+        None
     };
     let has_home = existing
         .as_ref()
@@ -1071,29 +1147,28 @@ fn run(cfg: &Config, log: &Logger) -> Result<Outcome> {
     // -- fatal preflight ----------------------------------------------------
     check_password(cfg).context("cannot resolve restic password via configured passwordCommand")?;
 
-    // Drop stale locks first: a lock whose owning process is dead would
-    // otherwise fail every future run until someone notices (this silently
-    // killed every daily run 2026-07-13..27). `restic unlock` never touches
-    // locks held by live processes, so a genuinely running backup still
-    // trips the check below. Errors ignored — the repo may not exist yet.
-    let _ = run_restic_capture(cfg, log, &cfg.repo, &strs(&["unlock"]));
+    let pre_snapshots = if repo_exists(cfg, log, &cfg.repo, CONNECT_POLICY)
+        .context("cannot reach the primary repository")?
+    {
+        // Drop stale locks first: a lock whose owning process is dead would
+        // otherwise fail every future run until someone notices (this
+        // silently killed every daily run 2026-07-13..27). `restic unlock`
+        // never touches locks held by live processes, so a genuinely running
+        // backup still trips the check below.
+        let _ = run_restic_capture(cfg, log, &cfg.repo, &strs(&["unlock"]));
 
-    // Bail if another backup is already running. A failing lock listing means
-    // the repo may simply not exist yet — auto-init below handles that.
-    if let Ok(out) = run_restic_capture(cfg, log, &cfg.repo, &strs(&["list", "locks", "--no-lock"])) {
-        if out.lines().any(|l| !l.trim().is_empty()) {
+        // Bail if another backup is already running.
+        let locks = run_restic_capture(cfg, log, &cfg.repo, &strs(&["list", "locks", "--no-lock"]))
+            .context("cannot check the primary repository for a running backup")?;
+        if locks.lines().any(|l| !l.trim().is_empty()) {
             bail!("restic repo is locked — another backup is still running");
         }
-    }
-
-    let pre_snapshots = match snapshots(cfg, log, &cfg.repo) {
-        Ok(list) => list,
-        Err(_) => {
-            log.line("Initializing restic repository...");
-            run_restic_logged(cfg, log, &cfg.repo, &strs(&["init"]))
-                .context("cannot reach or initialize the primary repository")?;
-            Vec::new()
-        }
+        snapshots(cfg, log, &cfg.repo).context("cannot list snapshots in the primary repository")?
+    } else {
+        log.line("Initializing restic repository...");
+        run_restic_logged(cfg, log, &cfg.repo, &strs(&["init"]))
+            .context("cannot initialize the primary repository")?;
+        Vec::new()
     };
 
     // -- pre-backup retrieval test ------------------------------------------
@@ -1962,6 +2037,72 @@ mod tests {
         };
         let log = Logger::create(&log_dir)?;
         Ok((root, cfg, log))
+    }
+
+    /// A stand-in restic: records every call, and exits `code` with a DNS-like
+    /// error for the first `failures` calls.
+    fn fake_restic(root: &Path, failures: u32, code: i32) -> Result<(String, PathBuf)> {
+        use std::os::unix::fs::PermissionsExt;
+        let calls = root.join("calls");
+        let bin = root.join("fake-restic");
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{0}'\n\
+                 if [ $(wc -l < '{0}') -le {failures} ]; then\n\
+                 echo 'lookup oauth2.googleapis.com: no such host' >&2; exit {code}\nfi\n",
+                calls.display()
+            ),
+        )?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+        Ok((bin.to_string_lossy().into_owned(), calls))
+    }
+
+    const TEST_POLICY: ConnectPolicy = ConnectPolicy { attempts: 3, delay: Duration::ZERO };
+
+    #[test]
+    fn unreachable_repo_is_retried_until_it_answers() -> Result<()> {
+        let (root, mut cfg, log) = e2e_setup(1, 1, false)?;
+        let (bin, calls) = fake_restic(root.path(), 2, 1)?;
+        cfg.restic_bin = bin;
+        assert!(repo_exists(&cfg, &log, &cfg.repo, TEST_POLICY)?);
+        assert_eq!(fs::read_to_string(calls)?.lines().count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn unreachable_repo_is_an_error_and_never_missing() -> Result<()> {
+        let (root, mut cfg, log) = e2e_setup(1, 1, false)?;
+        let (bin, calls) = fake_restic(root.path(), 99, 1)?;
+        cfg.restic_bin = bin;
+        let err = format!("{:#}", repo_exists(&cfg, &log, &cfg.repo, TEST_POLICY).unwrap_err());
+        assert!(err.contains("unreachable after 3 attempt(s)"), "{err}");
+        assert!(err.contains("no such host"), "the cause must survive: {err}");
+        assert_eq!(fs::read_to_string(calls)?.lines().count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_password_is_not_retried() -> Result<()> {
+        let (root, mut cfg, log) = e2e_setup(1, 1, false)?;
+        let (bin, calls) = fake_restic(root.path(), 99, 12)?;
+        cfg.restic_bin = bin;
+        assert!(repo_exists(&cfg, &log, &cfg.repo, TEST_POLICY).is_err());
+        assert_eq!(fs::read_to_string(calls)?.lines().count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn real_restic_reports_missing_then_existing() -> Result<()> {
+        if !restic_available() {
+            eprintln!("SKIPPED: restic not on PATH");
+            return Ok(());
+        }
+        let (_root, cfg, log) = e2e_setup(1, 1, false)?;
+        assert!(!repo_exists(&cfg, &log, &cfg.repo, TEST_POLICY)?);
+        run_restic_logged(&cfg, &log, &cfg.repo, &strs(&["init"]))?;
+        assert!(repo_exists(&cfg, &log, &cfg.repo, TEST_POLICY)?);
+        Ok(())
     }
 
     #[test]
